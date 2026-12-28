@@ -1326,16 +1326,25 @@ class Controller:
                 raise ControlError("A context edit took the next message out of the transcript, so the conversation "
                                    "cannot be cut after this reply.")
             items = items[:cut]
+        saved = (self.dir / "prompt.md").is_file()
         # The branch overwrites prompt.md from the source session, so a broken user override must not block branching.
         d = session.create(self.cwd, interactive=True,
                            project=session.project_path(session.info(self.dir)) is not None,
-                           prompt="" if (self.dir / "prompt.md").is_file() else None)
-        for name in ("config.json", "prompt.md", "snapshots.json"):
-            if (self.dir / name).exists():
-                shutil.copy2(self.dir / name, d / name)
-        for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
-            if (self.dir / name).is_dir():
-                shutil.copytree(self.dir / name, d / name)
+                           prompt="" if saved else None)
+        try:
+            # prompt.md first and without another existence check: a source file that vanished, or a copy that
+            # fails, must not leave a session to resume whose prompt is the placeholder create() wrote for these.
+            if saved:
+                shutil.copy2(self.dir / "prompt.md", d / "prompt.md")
+            for name in ("config.json", "snapshots.json"):
+                if (self.dir / name).exists():
+                    shutil.copy2(self.dir / name, d / name)
+            for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
+                if (self.dir / name).is_dir():
+                    shutil.copytree(self.dir / name, d / name)
+        except OSError:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
         (d / "log").mkdir(exist_ok=True)
         session.copy_journal(self.dir, d)
         if n + 1 < len(shown):                             # what came after, taken back as a rewind takes it back

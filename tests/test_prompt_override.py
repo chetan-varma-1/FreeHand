@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import threading
 import urllib.error
 import urllib.request
@@ -147,6 +148,16 @@ def test_invalid_utf8_and_unreadable_override_fail_cleanly_without_orphans(tmp_p
     assert not session.sessions_dir().exists() or list(session.sessions_dir().iterdir()) == []
 
 
+def test_create_with_unusable_settings_leaves_no_session_behind(tmp_path):
+    # new_config runs before any directory is made, so settings it cannot survive must not leave an orphan that a
+    # fork had given the empty placeholder prompt.md to (one `freehand --resume` would run without instructions).
+    session.settings_path().write_text('{"provider": "no such service"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown provider"):
+        session.create(tmp_path, interactive=False)
+    assert not session.sessions_dir().exists() or list(session.sessions_dir().iterdir()) == []
+    assert not (auth.home() / "workspaces").exists()
+
+
 def test_placeholders_still_substitute_and_resumed_session_keeps_saved_prompt(tmp_path):
     srv = FakeResponses([[say("first")], [say("second")], [say("third")], [say("fourth")]])
     try:
@@ -226,6 +237,40 @@ def test_fork_and_web_branch_preserve_saved_prompt_even_with_broken_override(tmp
         srv.close()
 
 
+def test_fork_and_branch_copy_failure_leave_no_placeholder_prompt_behind(tmp_path, monkeypatch):
+    srv = FakeResponses([[say("one")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("api_key_env", "OFFLINE_KEY")
+        src = session.create(tmp_path, interactive=True)
+        ctl = control.Controller(src, tmp_path)
+        try:
+            ctl.send("hello")
+            wait_until(lambda: not ctl.busy, what="the turn to end")
+            made = list(session.sessions_dir().iterdir())
+
+            def locked(source, destination):
+                raise PermissionError("the file is locked")
+
+            monkeypatch.setattr(shutil, "copy2", locked)
+            with pytest.raises(PermissionError):
+                session.fork(src)
+            assert list(session.sessions_dir().iterdir()) == made
+
+            def vanished(source, destination):
+                raise FileNotFoundError("prompt.md is gone")
+
+            monkeypatch.setattr(shutil, "copy2", vanished)
+            with pytest.raises(FileNotFoundError):
+                ctl.branch(0)
+            assert list(session.sessions_dir().iterdir()) == made
+        finally:
+            ctl.closed = True
+            ctl.suggestions.cancel()
+    finally:
+        srv.close()
+
+
 def test_cli_run_print_override_resume_and_error(tmp_path, monkeypatch, capsys):
     srv = FakeResponses([[say("first")], [say("resumed")]])
     try:
@@ -270,6 +315,25 @@ def test_cli_run_interactive_reports_bad_override(tmp_path, monkeypatch, capsys)
     captured = capsys.readouterr()
     assert rc == 2
     assert "prompt.md" in captured.err
+
+
+def test_cli_fork_of_session_without_prompt_reports_invalid_prompt(tmp_path, monkeypatch, capsys):
+    src = session.create(tmp_path, interactive=False)
+    (src / "prompt.md").unlink()                 # a session old enough to predate prompt.md
+    _override_path().write_bytes(b"\x80\x81")
+
+    rc = cli.run_print("task", tmp_path, {}, as_json=True, resume=src.name, fork=True)
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert rc == 2 and payload["error_code"] == "invalid_prompt"
+    assert "prompt.md" in payload["summary"]
+    assert list(session.sessions_dir().iterdir()) == [src]
+
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    args = argparse.Namespace(resume=src.name, cont=False, fork=True, first=None)
+    rc = cli.run_interactive(tmp_path, args, {})
+    captured = capsys.readouterr()
+    assert rc == 2 and "prompt.md" in captured.err
+    assert list(session.sessions_dir().iterdir()) == [src]
 
 
 def test_web_api_uses_override_and_refuses_bad_override_before_worktree(tmp_path, monkeypatch):
@@ -388,3 +452,28 @@ def test_acp_new_uses_override_and_load_preserves_saved_prompt(tmp_path, monkeyp
     finally:
         for conv in list(srv.sessions.values()):
             conv.close()
+
+
+def test_acp_new_with_broken_override_names_prompt_file(tmp_path, monkeypatch):
+    class DummyBroker:
+        def __init__(self, directory, specs):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(acp.acp_mcp, "Broker", DummyBroker)
+    _override_path().write_bytes(b"\xff\xfeinvalid")
+    replies = []
+    srv = acp.Server(write=replies.append, overrides={})
+    try:
+        srv.dispatch("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, 0)
+        srv.receive(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "session/new",
+                                "params": {"cwd": str(tmp_path), "mcpServers": []}}).encode("utf-8"))
+        error = replies[-1]["error"]
+        assert error["code"] == -32602
+        assert "prompt.md" in error["message"]
+        assert "Invalid session or MCP configuration" not in error["message"]
+        assert not session.sessions_dir().exists() or list(session.sessions_dir().iterdir()) == []
+    finally:
+        srv.close()

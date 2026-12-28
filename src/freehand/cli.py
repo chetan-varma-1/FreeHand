@@ -641,7 +641,10 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             print("No earlier session in this directory; starting a new one.", file=sys.stderr)
     if d is not None and fork:                          # --fork: go on in a copy; the session picked stays as it was
         before = d.name
-        d = session.fork(d)
+        try:
+            d = session.fork(d)
+        except session.PromptError as exc:              # a fork of a session without prompt.md reads the override
+            return startup_error(str(exc), "invalid_prompt", as_json)
         print(f"Forked {before} into {d.name}.", file=sys.stderr)
     console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
@@ -744,7 +747,10 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     resumed = d is not None
     if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
         before = d.name
-        d = session.fork(d)
+        try:
+            d = session.fork(d)
+        except session.PromptError as exc:               # a fork of a session without prompt.md reads the override
+            return startup_error(str(exc), "invalid_prompt", False)
         print(f"Forked {before} into {d.name}.", file=sys.stderr)
     if d is None:
         if session.trust(cwd) is None and ask_trust(cwd) is None:
