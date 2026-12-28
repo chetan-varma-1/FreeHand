@@ -64,6 +64,7 @@ own `config.json`.
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
 | `cache_instructions` | boolean | `false` | let GPT-6.3 Astra cache fixed instructions (see below) |
+| `programmatic_tool_calling` | boolean | `false` | `openai-responses`: opt in to Programmatic Tool Calling |
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
 | `instruction_fallbacks` | list of file names | `["CLAUDE.md"]` | in a trusted folder, a directory with no `AGENTS.md` reads the first of these that exists instead; never both. `[]` turns it off |
@@ -83,6 +84,13 @@ request names `gpt-6.3-astra` exactly, Freehand sends the same fixed instruction
 instead of in the top-level `instructions` field. This changes instruction order so later calls can reuse the prefix.
 It does not change the saved transcript or status messages. Persistent mode and compaction requests keep the original
 layout. Leave this off for gateways that require nonempty top-level instructions.
+
+Set `"programmatic_tool_calling": true` in `~/.freehand/config.json` (or in a session's `config.json`) to opt in on
+compatible OpenAI Responses connections. Freehand adds `{"type": "programmatic_tool_calling"}` to `tools` and marks
+`bash` with `"allowed_callers": ["direct", "programmatic"]` while keeping `request_user_input` direct-only. Tool
+outputs echo each call's `caller` metadata, `program` items (including `id`, `call_id`, `code` and `fingerprint`) and
+`program_output` items stay intact for `store: false` replay, and a response containing only `program_output` continues
+the turn. Leave this `false` (the default) for direct calling only or gateways that do not support it.
 
 ### Models settings (web and desktop)
 
