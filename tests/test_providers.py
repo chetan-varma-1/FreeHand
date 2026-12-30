@@ -588,6 +588,26 @@ def test_openrouter_reasoning_details_and_mistral_quirks_and_stream_options_fall
     assert m["cost_known"] is True and m["cost_usd"] == 0.0025
 
 
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("router_fee", [0, 0.00001])
+def test_openrouter_byok_spend_counts_toward_the_session_limit(tmp_path, stream, router_fee):
+    usage = {"prompt_tokens": 10, "completion_tokens": 2, "cost": router_fee, "is_byok": True,
+             "cost_details": {"upstream_inference_cost": 0.00007}}
+    answer = {"content": "done"}
+    srv = FakeChat([answer if stream else ("json", answer)], usage=usage)
+    try:
+        h = chat_session(tmp_path, srv.url, model="anthropic/claude-sonnet-5.5", stream=stream, max_cost_usd=0.00006)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        assert agent.submit("first")[0] == "replied"
+        assert agent.submit("second")[0] == "stopped_max_cost"
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1
+    assert meta(h)["cost_known"] is True
+    assert meta(h)["cost_usd"] == pytest.approx(0.00007 + router_fee)
+
+
 def test_service_presets_configure_chat_sessions(tmp_path, monkeypatch, capsys):
     import io
     import sys
@@ -962,48 +982,81 @@ def test_responses_prune_transformations_drops_only_removed_reasoning():
     ]
 
 
-def test_astra_cache_instructions_only_changes_outgoing_prefix():
+def test_official_astra_caches_instructions_only_in_the_outgoing_prefix():
     api = providers.Responses()
     user = api.user([{"type": "input_text", "text": "hello"}])
     status = api.note("[harness] turn 1")
-    agent = SimpleNamespace(cfg={"model": "gpt-6.3-astra"}, prompt="fixed", tools=[],
-                            items=[user, status], meta={"session_id": "same"})
+    agent = SimpleNamespace(cfg={"model": "gpt-6.3-astra", "api_base": "https://gateway.example/v1"},
+                            prompt="fixed", tools=[], items=[user, status], meta={"session_id": "same"})
     original = api.body(agent, plan=True)
     assert original["instructions"] == "fixed" and original["input"] == [user, status]
-    agent.cfg["cache_instructions"] = True
     expected = dict(original, instructions="", input=[api.note("fixed"), user, status])
+    agent.cfg["api_base"] = api.api_base + "/"
     for plan in (True, False, True):
         assert api.body(agent, plan) == expected
         assert agent.items == [user, status]
+    agent.cfg["cache_instructions"] = False  # A session saved before automatic caching.
+    assert api.body(agent, plan=True) == expected
 
 
-@pytest.mark.parametrize("model,effort,summary", [
-    ("gpt-6.2-astra", "medium", False), ("gpt-6.2-sol", "medium", False), ("gpt-6.1-sol", "medium", False),
-    ("gpt-5", "medium", False), ("custom/gpt-6.3-astra", "medium", False),
-    ("gpt-6.3-astra", "persistent", False), ("gpt-6.3-astra", "medium", True),
+@pytest.mark.parametrize("overrides,summary", [
+    ({"model": "gpt-6.2-astra"}, False), ({"model": "gpt-6.2-sol"}, False), ({"model": "gpt-6.1-sol"}, False),
+    ({"model": "gpt-5"}, False), ({"model": "custom/gpt-6.3-astra"}, False),
+    ({"reasoning_effort": "persistent"}, False), ({}, True),
+    ({"api_base": "https://gateway.example/v1"}, False), ({"api_base": "https://api.openai.com/v1/custom"}, False),
+    ({"gateway": {"api_base": "https://api.openai.com/v1"}}, False),
 ])
-def test_instruction_experiment_preserves_other_requests(model, effort, summary):
+def test_other_requests_keep_top_level_instructions(overrides, summary):
     api = providers.Responses()
-    agent = SimpleNamespace(cfg={"model": model, "reasoning_effort": effort}, prompt="fixed", tools=[],
-                            items=[api.user([{"type": "input_text", "text": "hello"}])],
+    cfg = {"model": "gpt-6.3-astra", "api_base": api.api_base, **overrides}
+    agent = SimpleNamespace(cfg=cfg, prompt="fixed", tools=[], items=[api.user([{"type": "input_text", "text": "hi"}])],
                             meta={"session_id": "same"}, _compacting=summary)
     for plan in (True, False):
         agent.cfg.pop("cache_instructions", None)
-        before = json.dumps(api.body(agent, plan))
+        body = api.body(agent, plan)
+        assert body["instructions"] == "fixed" and body["input"] == agent.items
+        before = json.dumps(body)
         agent.cfg["cache_instructions"] = True
         assert json.dumps(api.body(agent, plan)) == before
 
 
 @pytest.mark.parametrize("interactive", [True, False])
-def test_new_astra_sessions_opt_in_to_instruction_caching(tmp_path, monkeypatch, interactive):
+def test_new_astra_sessions_need_no_instruction_setting(tmp_path, monkeypatch, interactive):
     monkeypatch.setenv("FREEHAND_HOME", str(tmp_path))
     settings = {"provider": "openai-responses", "model": "gpt-6.3-astra"}
     path = tmp_path / "config.json"
     path.write_text(json.dumps(settings))
-    assert not session.new_config(tmp_path, interactive=interactive).get("cache_instructions")
-    path.write_text(json.dumps({**settings, "cache_instructions": True}))
     cfg = session.new_config(tmp_path, interactive=interactive)
-    assert cfg["cache_instructions"] is True
+    assert "cache_instructions" not in cfg
+    path.write_text(json.dumps({**settings, "cache_instructions": True}))
+    assert session.new_config(tmp_path, interactive=interactive) == cfg
+    api = providers.Responses()
+    agent = SimpleNamespace(cfg=cfg, prompt="fixed", tools=[], items=[], meta={"session_id": "same"})
+    assert api.body(agent, plan=False)["input"] == [api.note("fixed")]
+
+
+@pytest.mark.parametrize("stop", ["max_tokens", "model_context_window_exceeded"])
+def test_anthropic_only_continues_an_output_limit(tmp_path, monkeypatch, stop):
+    first = [text("unfinished")]
+    if stop != "max_tokens":
+        first.append(tool_use("bash", 7, command="touch should-not-run"))
+    srv = FakeAnthropic([(first, stop), [text("continued")]])
+    try:
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, context_window=200000)
+        a = load_runtime(h).Agent(h)
+        a.start()
+        status, answer = a.submit("start")
+    finally:
+        srv.close()
+    if stop == "max_tokens":
+        assert (status, answer) == ("replied", "continued")
+        assert len(srv.requests) == 2 and "unfinished" in str(srv.requests[-1]["messages"])
+    else:
+        assert not (tmp_path / "work" / "should-not-run").exists()
+        assert status == "context_full" and "200,000" in answer
+        assert len(srv.requests) == meta(h)["model_calls"] == 1
+        assert meta(h)["tool_calls"] == 0 and meta(h)["output_tokens"] > 0
+        assert transcript(h) == srv.requests[0]["messages"]
 
 
 def test_programmatic_tool_calling_is_opt_in_and_marks_only_bash():
@@ -1286,3 +1339,59 @@ def test_compaction_keeps_program_span_whole():
     assert "[program incomplete]" in compaction.serialize([unfinished], api)
     huge = {"type": "program_output", "id": "po3", "call_id": "cp3", "result": "r" * 2500, "status": "completed"}
     assert "truncated" in compaction.serialize([huge], api)
+
+
+
+def test_programmatic_result_is_checkpointed_with_caller_before_tool_end(tmp_path):
+    from fakes import FakeResponses, say
+
+    caller = {"type": "program", "caller_id": "program_checkpoint"}
+    call = {"type": "function_call", "call_id": "checkpoint_call", "name": "bash",
+            "arguments": json.dumps({"command": "echo checkpoint"}), "caller": caller}
+    srv = FakeResponses([[call], [say("done")]])
+    saved = []
+    try:
+        h = make_session(tmp_path, srv.url, programmatic_tool_calling=True)
+        agent = load_runtime(h).Agent(h)
+
+        def observe(kind, payload):
+            if kind == "tool_end":
+                saved.extend(it for it in transcript(h) if it.get("type") == "function_call_output")
+
+        agent.observer = observe
+        assert agent.run() == 0
+    finally:
+        srv.close()
+    assert len(saved) == 1
+    assert saved[0]["call_id"] == "checkpoint_call" and saved[0]["caller"] == caller
+    assert "checkpoint" in saved[0]["output"]
+
+
+def test_context_exhaustion_does_not_run_or_replay_partial_program_calls(tmp_path, monkeypatch):
+    from fakes import FakeResponses
+
+    caller = {"type": "program", "caller_id": "program_overflow"}
+    output = {"type": "program_output", "call_id": "program_overflow", "result": "partial", "status": "incomplete"}
+    call = {"type": "function_call", "call_id": "partial_call", "name": "bash",
+            "arguments": json.dumps({"command": "echo partial"}), "caller": caller}
+    srv = FakeResponses([[output, call]])
+    ran = []
+    try:
+        h = make_session(tmp_path, srv.url, programmatic_tool_calling=True)
+        agent = load_runtime(h).Agent(h)
+        original = agent.call_model
+
+        def exhausted():
+            response = original()
+            response.update(status="incomplete", incomplete_details={"reason": "context_window_exceeded"})
+            return response
+
+        monkeypatch.setattr(agent, "call_model", exhausted)
+        monkeypatch.setattr(agent, "tool_bash", lambda *args: ran.append(args))
+        agent.start()
+        status, _ = agent.submit("start")
+    finally:
+        srv.close()
+    assert status == "context_full"
+    assert not ran and len(srv.requests) == 1
+    assert all(it.get("type") not in ("function_call", "program_output") for it in agent.items)
