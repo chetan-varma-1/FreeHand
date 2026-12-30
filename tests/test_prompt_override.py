@@ -477,3 +477,25 @@ def test_acp_new_with_broken_override_names_prompt_file(tmp_path, monkeypatch):
         assert not session.sessions_dir().exists() or list(session.sessions_dir().iterdir()) == []
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("scratch", [False, True])
+def test_preselected_config_and_personal_prompt_are_preserved(tmp_path, monkeypatch, scratch):
+    custom = "Personal prompt with a preselected connection.\n"
+    _override_path().write_text(custom, encoding="utf-8")
+    config = {"provider": "openai-chat", "model": "selected-model", "workdir": "old-directory"}
+    original = dict(config)
+
+    def unexpected_config(*args, **kwargs):
+        raise AssertionError("An already selected config must not be resolved again")
+
+    monkeypatch.setattr(session, "new_config", unexpected_config)
+    directory = session.create(None if scratch else tmp_path, interactive=True, web=True, config=config)
+    saved = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+    assert saved["provider"] == config["provider"] and saved["model"] == config["model"]
+    assert Path(saved["workdir"]).is_dir()
+    assert saved["workdir"] != "old-directory"
+    assert config == original
+    assert (directory / "prompt.md").read_text(encoding="utf-8") == (
+        custom + session.DISPLAY_NOTE + session.INTERACTIVE_NOTE
+    )

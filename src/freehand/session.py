@@ -20,7 +20,7 @@ from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import modelmetadata, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
+from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, supports_persistent
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -45,7 +45,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "request_user_input", "next_question", "send_reasoning", "image_max_bytes",
                  "context_window", "max_output_tokens", "model_options", "service_tier",
-                 "cache_instructions", "cache_keepalive_s", "cache_keepalive_max")
+                 "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
@@ -215,6 +215,26 @@ def load_settings() -> dict[str, Any]:
         return {}
 
 
+CONVERSATION_DEFAULTS = {"progress_updates": True, "request_user_input": True, "next_question": False}
+
+
+def apply_conversation_settings(agent: Agent) -> bool:
+    """Overlay preferences between interactive turns without rewriting any session's config.json."""
+    try:
+        settings = read_settings()
+    except SettingsError:
+        return False  # Keep the last good choices while the user repairs the file.
+    changes = {}
+    for key, default in CONVERSATION_DEFAULTS.items():
+        value = settings.get(key, default)
+        if type(value) is bool and agent.cfg.get(key) is not value:
+            changes[key] = value
+    agent.cfg.update(changes)
+    if "progress_updates" in changes or "request_user_input" in changes:
+        agent.load_prompt()
+    return bool(changes)
+
+
 def gateway() -> dict[str, Any] | None:
     """The "gateway" setting: one service that serves GPT through the Responses API and Claude through the Messages
     API with one key (such as LiteLLM), e.g. {"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "..."}.
@@ -366,6 +386,15 @@ def additional_directories(project: Path, settings: dict[str, Any] | None = None
     return list(dict.fromkeys(Path(p) for p in paths if isinstance(p, str) and Path(p).is_absolute()))
 
 
+def local_path(raw: str) -> Path:
+    """Expand only the current user's home, without looking up other accounts."""
+    if not raw.startswith("~"):
+        return Path(raw)
+    if raw != "~" and not raw.startswith(("~/", "~" + os.sep)):
+        raise ValueError("Use ~ for only your own home directory, or give an explicit path.")
+    return Path(str(Path.home()) + raw[1:])
+
+
 def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool = False) -> list[Path]:
     """Change the person's file picker without loading configuration from the added folder."""
     raw = raw.strip()
@@ -374,7 +403,7 @@ def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool
     if not raw:
         raise ValueError("Which folder?")
     try:
-        path = Path(os.path.abspath(cwd / Path(raw).expanduser()))
+        path = Path(os.path.abspath(cwd / local_path(raw)))
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(f"Cannot resolve {raw}: {exc}") from None
     try:
@@ -749,9 +778,11 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
@@ -795,7 +826,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
-           prompt: str | None = None) -> Path:
+           prompt: str | None = None, config: dict[str, Any] | None = None) -> Path:
     # Read before creating session or workspace directories so a bad override leaves nothing behind.
     if prompt is None:
         prompt = base_prompt()
@@ -808,7 +839,10 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd = (auth.home() / "workspaces" / sid).resolve()
     # Also decided before anything is written: settings this cannot be used must not leave a half-made session
     # behind (one forked into would keep the placeholder prompt.md as its whole system prompt).
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    if config is None:
+        config = new_config(cwd, interactive=interactive, overrides=overrides)
+    else:
+        config = dict(config, workdir=str(cwd))
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
